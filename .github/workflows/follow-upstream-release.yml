@@ -1,0 +1,179 @@
+name: Follow upstream release
+
+# Once a day, look for a stable release published by liguobao/ds-harness-remote
+# that the fork has not released as an unsigned iOS IPA yet. For each missing
+# tag, merge the upstream tag into fork main (keeping the fork's workflow
+# files), push a tag with the same name on that merge commit, then dispatch
+# ios-unsigned-ipa.yml at the tag. That workflow builds the IPA and attaches it
+# to the matching Release because github.ref is refs/tags/<tag> on a dispatch
+# against a tag ref.
+#
+# Schedule is UTC 00:00 (08:00 Asia/Shanghai). Manual runs accept dry_run=true
+# to inspect candidates without pushing commits/tags or dispatching builds.
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only list missing upstream releases; do not tag or build"
+        required: false
+        default: false
+        type: boolean
+
+# contents:write pushes the merge commit and tag and creates the Release from
+# the dispatched workflow; actions:write lists runs and dispatches the IPA
+# workflow.
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: follow-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  follow:
+    name: Follow upstream Release with unsigned IPA
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out fork main with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Find upstream releases missing from fork
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          UPSTREAM: liguobao/ds-harness-remote
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+
+          # Stable upstream release tags only (drafts/prereleases are ignored).
+          mapfile -t upstream_tags < <(
+            gh api --paginate "repos/${UPSTREAM}/releases?per_page=100" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$' \
+              | sort -Vu || true
+          )
+
+          if [ "${#upstream_tags[@]}" -eq 0 ]; then
+            echo "No stable upstream releases found."
+            echo "candidates=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Stable upstream releases: ${upstream_tags[*]}"
+
+          # Track fork releases that already carry a non-empty IPA asset.
+          mapfile -t fork_releases < <(
+            gh api --paginate "repos/${REPO}/releases?per_page=100" \
+              --jq '.[] | select(.draft == false) | [.tag_name, ([.assets[] | select(.size > 0) | .name] | join(" "))] | @tsv'
+          )
+
+          baseline=""
+          declare -A has_ipa=()
+          for line in "${fork_releases[@]}"; do
+            [ -n "$line" ] || continue
+            tag="${line%%$'\t'*}"
+            assets="${line#*$'\t'}"
+            if [[ " ${assets} " == *".ipa "* ]]; then
+              has_ipa["${tag}"]=1
+              if [ -z "$baseline" ] || [ "$(printf '%s\n%s\n' "$baseline" "$tag" | sort -V | tail -n1)" = "$tag" ]; then
+                baseline="${tag}"
+              fi
+            fi
+          done
+          echo "Highest fork release with IPA asset: ${baseline:-none}"
+
+          candidates=()
+          for tag in "${upstream_tags[@]}"; do
+            if [ -n "${has_ipa[$tag]:-}" ]; then
+              echo "skip ${tag}: fork already has an IPA asset"
+              continue
+            fi
+            if [ -n "$baseline" ] && [ "$(printf '%s\n%s\n' "$baseline" "$tag" | sort -V | tail -n1)" = "$baseline" ]; then
+              echo "skip ${tag}: not newer than fork baseline ${baseline}"
+              continue
+            fi
+            candidates+=("$tag")
+          done
+
+          # With no published fork baseline yet, only follow the newest upstream
+          # release instead of backfilling the whole release history.
+          if [ -z "$baseline" ] && [ "${#candidates[@]}" -gt 1 ]; then
+            newest="${candidates[${#candidates[@]}-1]}"
+            echo "No fork IPA baseline; limiting candidates to newest ${newest}"
+            candidates=("$newest")
+          fi
+
+          if [ "${#candidates[@]}" -eq 0 ]; then
+            echo "No missing upstream releases."
+            echo "candidates=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Candidate releases: ${candidates[*]}"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry_run=true: skipping merge, tag push, and workflow dispatch"
+          fi
+          {
+            echo "candidates<<__CANDIDATES__"
+            printf '%s\n' "${candidates[@]}"
+            echo "__CANDIDATES__"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream tags and dispatch unsigned IPA builds
+        if: steps.detect.outputs.candidates != '' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          UPSTREAM: liguobao/ds-harness-remote
+          CANDIDATES: ${{ steps.detect.outputs.candidates }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "::group::Follow upstream release ${tag}"
+
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+              git fetch --force --no-tags origin "refs/tags/${tag}:refs/tags/${tag}"
+              tag_sha="$(git rev-parse "${tag}^{commit}")"
+              if ! git cat-file -e "${tag_sha}:.github/workflows/ios-unsigned-ipa.yml" 2>/dev/null; then
+                echo "::error::Fork tag ${tag} does not contain .github/workflows/ios-unsigned-ipa.yml"
+                exit 1
+              fi
+            else
+              git fetch --no-tags "https://github.com/${UPSTREAM}.git" "refs/tags/${tag}"
+              upstream_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+              if git merge-base --is-ancestor "${upstream_sha}" HEAD; then
+                echo "main already contains upstream ${tag}; tagging current HEAD"
+              else
+                echo "Merging upstream ${tag} (${upstream_sha}) into fork main"
+                if ! git merge --no-edit --no-ff "${upstream_sha}"; then
+                  echo "::error::Could not merge upstream ${tag}; resolve the conflict manually and re-run"
+                  exit 1
+                fi
+              fi
+              git push origin HEAD:refs/heads/main
+              git tag "${tag}" HEAD
+              git push origin "refs/tags/${tag}"
+              tag_sha="$(git rev-parse "${tag}^{commit}")"
+            fi
+
+            active_runs="$(gh api "repos/${REPO}/actions/workflows/ios-unsigned-ipa.yml/runs?per_page=100" \
+              | jq --arg sha "${tag_sha}" '[.workflow_runs[] | select(.head_sha == $sha and (.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "pending" or .status == "requested"))] | length')"
+
+            if [ "${active_runs}" -gt 0 ]; then
+              echo "${tag} already has ${active_runs} active ios-unsigned-ipa workflow run(s); skipping dispatch"
+            else
+              gh workflow run ios-unsigned-ipa.yml --repo "${REPO}" --ref "${tag}"
+              echo "Dispatched ios-unsigned-ipa.yml at ${tag} (${tag_sha})"
+            fi
+            echo "::endgroup::"
+          done <<< "${CANDIDATES}"
