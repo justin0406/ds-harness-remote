@@ -10,7 +10,9 @@ name: iOS unsigned IPA
 # A manual run uploads the IPA as a workflow artifact. A `v*` tag additionally
 # attaches it to that tag's GitHub Release, mirroring the unsigned HarmonyOS
 # HAP and the Android APK. Only a collaborator with write access can push a tag
-# or dispatch a workflow, which is why `contents: write` is acceptable here.
+# or dispatch a workflow. The build job runs dependency install scripts and
+# third-party source, so it only reads the repository; a separate publish job
+# holds `contents: write` and runs for tag pushes only.
 on:
   workflow_dispatch:
   push:
@@ -18,7 +20,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ios-unsigned-ipa-${{ github.ref }}
@@ -40,9 +42,16 @@ jobs:
     # dependable again.
     runs-on: macos-26-intel
     timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.package.outputs.name }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Expo SDK 57 needs a current Xcode. Rather than pinning a path that may
       # not exist on a future image, take the runner default and log what is
@@ -53,12 +62,12 @@ jobs:
           xcodebuild -showsdks | sed -n '1,12p'
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 9.15.4
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24.22.3
           cache: pnpm
@@ -81,12 +90,13 @@ jobs:
         run: pnpm --filter './packages/**' -r build
 
       - name: Check out Intelligent UI renderer source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: dreamfarer-space/deepseek-harness-intelligent-ui
           # Pinned upstream PR #82 merge commit; update only after auditing the new artifact.
           ref: f3735efffd823f8c34817f4e8554743ac3276225
           path: .deps/deepseek-harness-intelligent-ui
+          persist-credentials: false
 
       - name: Verify pinned Intelligent UI renderer
         run: |
@@ -115,7 +125,7 @@ jobs:
       # here would hash a deleted file and pin the cache to a constant key.
       # Hash the regenerated Podfile and the iOS manifest instead.
       - name: Cache CocoaPods
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/ios/ios/Pods
           key: ${{ runner.os }}-pods-${{ hashFiles('apps/ios/ios/Podfile', 'apps/ios/package.json') }}
@@ -259,7 +269,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the unsigned IPA
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ios-unsigned-ipa-${{ github.sha }}
           path: artifacts/ios/*.ipa
@@ -269,7 +279,8 @@ jobs:
       # A tag is the release signal and release.yml already rejects a tag that
       # disagrees with the manifests. Refuse to publish under a tag that does not
       # carry this version, so a stray tag cannot create a Release asset whose
-      # name misrepresents the build. The artifact above is already uploaded.
+      # name misrepresents the build. The artifact above is already uploaded;
+      # failing here keeps the publish job from running.
       - name: Verify the tag carries this version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -284,21 +295,6 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match version v${PLUGIN_VERSION} from apps/ios/app.json and packages/plugin/package.json; refusing to attach the IPA to a Release"
             exit 1
           }
-
-      - name: Stage the release asset
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          mkdir -p artifacts/release
-          cp "artifacts/ios/${{ steps.package.outputs.name }}" \
-            "artifacts/release/dsh-remote-ios-${{ github.ref_name }}-unsigned.ipa"
-
-      - name: Attach the IPA to the GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: artifacts/release/dsh-remote-ios-${{ github.ref_name }}-unsigned.ipa
-          fail_on_unmatched_files: true
 
       # The pnpm/pod logs are otherwise only visible to signed-in users. On a
       # dependency failure, publish the tail plus disk facts as an error
@@ -326,3 +322,41 @@ jobs:
           ESCAPED="$(sed -e 's/%/%25/g' -e 's/\r/%0D/g' "$REPORT" | awk 'BEGIN{ORS="%0A"} {print}')"
           echo "::error title=Dependency install failed on macOS::${ESCAPED}"
           cat "$REPORT"
+
+  # Runs only for tag pushes, after the read-only build job succeeded. Nothing
+  # from the build job executes here except the release asset; this is the only
+  # job that holds `contents: write`.
+  publish:
+    name: Publish unsigned IPA to Release
+    needs: ipa
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the unsigned IPA
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ios-unsigned-ipa-${{ github.sha }}
+          path: artifacts/ios
+
+      - name: Stage the release asset
+        env:
+          IPA_NAME: ${{ needs.ipa.outputs.name }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          test -f "artifacts/ios/${IPA_NAME}" || {
+            echo "::error::The downloaded artifact is missing ${IPA_NAME}"
+            exit 1
+          }
+          mkdir -p artifacts/release
+          cp "artifacts/ios/${IPA_NAME}" "artifacts/release/dsh-remote-ios-${TAG_NAME}-unsigned.ipa"
+
+      - name: Attach the IPA to the GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: artifacts/release/dsh-remote-ios-${{ github.ref_name }}-unsigned.ipa
+          fail_on_unmatched_files: true

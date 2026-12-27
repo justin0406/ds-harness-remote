@@ -39,9 +39,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out fork main with full history
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+
+      # Upstream-only workflows arrive through the merges below and rely on the
+      # upstream repository check inside each file. Verify current main first,
+      # and again after every merge before anything is pushed.
+      - name: Assert upstream-only workflows keep their repository guards
+        run: python3 .github/scripts/check_upstream_guards.py
 
       - name: Find upstream releases missing from fork
         id: detect
@@ -120,6 +126,16 @@ jobs:
             echo "dry_run=true: skipping merge, tag push, and workflow dispatch"
           fi
           {
+            echo '### Follow upstream release'
+            echo
+            echo "- Stable upstream releases: ${upstream_tags[*]}"
+            echo "- Highest fork release with IPA asset: ${baseline:-none}"
+            echo "- Candidates: ${candidates[*]}"
+            if [ "$DRY_RUN" = "true" ]; then
+              echo '- dry_run=true: merge, tag push, and workflow dispatch skipped'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
             echo "candidates<<__CANDIDATES__"
             printf '%s\n' "${candidates[@]}"
             echo "__CANDIDATES__"
@@ -157,6 +173,10 @@ jobs:
                 echo "Merging upstream ${tag} (${upstream_sha}) into fork main"
                 if ! git merge --no-edit --no-ff "${upstream_sha}"; then
                   echo "::error::Could not merge upstream ${tag}; resolve the conflict manually and re-run"
+                  exit 1
+                fi
+                if ! python3 .github/scripts/check_upstream_guards.py; then
+                  echo "::error::Refusing to push ${tag}: an upstream-only workflow lost its repository guard"
                   exit 1
                 fi
               fi
