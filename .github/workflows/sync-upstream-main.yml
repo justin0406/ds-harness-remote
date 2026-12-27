@@ -144,6 +144,8 @@ jobs:
             exit 0
           fi
 
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B sync/upstream-main
           if ! git merge-tree --write-tree HEAD refs/remotes/upstream/main >/dev/null 2>&1; then
             echo "::error::Upstream main conflicts with fork main; refusing to open a pull request"
