@@ -22,7 +22,7 @@ version settings.
 
 ## Signing is Xcode Cloud's job; Actions only verifies
 
-GitHub Actions never signs and never uploads. The unsigned `ios-build` job
+Upstream GitHub Actions never signs and never uploads. The unsigned `ios-build` job
 proves the app compiles on every relevant push, and Xcode Cloud — configured in
 App Store Connect against `apps/ios/ios/DSHRemote.xcworkspace` — owns signing,
 archiving and TestFlight distribution. Its bootstrap is
@@ -164,3 +164,79 @@ pnpm --dir apps/ios check                  # tsc over the shell
 ## Xcode Cloud
 
 The committed workspace includes the Xcode Cloud bootstrap for signed archives and TestFlight distribution. See the [workflow setup](ios-xcode-cloud.md).
+
+## Fork workflow: unsigned IPA releases (`justin0406/ds-harness-remote`)
+
+The fork adds two workflows on top of the upstream ones above. They only build
+and attach **unsigned** IPAs to the fork's own GitHub Releases; nothing is
+signed, submitted to Apple, or published to npm/upstream.
+
+- `ios-unsigned-ipa.yml` builds on `macos-26-intel` and uploads the IPA as a
+  workflow artifact on manual runs. On `v*` tag pushes the read-only `ipa` job
+  builds and validates the artifact; a separate `publish` job with
+  `contents: write` attaches `dsh-remote-ios-<tag>-unsigned.ipa` to that tag's
+  fork Release. Every action is pinned to a full commit SHA; Dependabot keeps
+  the pins current (`.github/dependabot.yml`, grouped daily PR).
+- `follow-upstream-release.yml` runs daily at 00:00 UTC and accepts
+  `dry_run=true`. It selects stable upstream releases that still have no
+  non-empty `.ipa` asset on the fork: missing tags among the newest 2 upstream
+  stable releases, plus any tag that already has a fork release without an
+  `.ipa` asset. There is no "highest fork release with IPA" baseline gate, so
+  an older tag that failed once is not skipped forever; every missing tag is
+  printed and written to the step summary. Tags with an open issue labeled
+  `upstream-follow-blocked` are skipped. For each candidate the job merges the
+  upstream tag into fork `main` (merge-tree pre-check, guard re-check, push
+  retry after syncing `origin/main`), pushes a tag on that merge commit, and
+  dispatches `ios-unsigned-ipa.yml` unless that commit already has an active
+  run. One tag failing never stops the remaining tags. Failed tags create or
+  update an issue labeled `upstream-follow-failed`; after 5 failed attempts
+  the issue also gets `upstream-follow-blocked` and the tag is no longer
+  retried until a maintainer closes the issue. A later successful run closes
+  the open failure issue. Fork `main` is merged with upstream only when
+  following a release tag; there is no weekly sync workflow yet, so between
+  upstream releases the fork can trail upstream by many commits.
+
+### Tag drift for `v0.6.12`
+
+The existing fork tag `v0.6.12` points at `47f0969` (the unsigned-IPA CI
+commit, parent `987bcd7`), which is 38 commits ahead of upstream `v0.6.12`
+(`c93c5288`). The current Release asset
+`dsh-remote-ios-v0.6.12-unsigned.ipa` was therefore built from that newer tree
+and is not byte-comparable with the upstream tag by name alone. Later fork tags
+are created on the merge commit produced by `follow-upstream-release.yml`: they
+share the upstream tag name but carry the fork's workflow files and any prior
+fork commits. When auditing a fork IPA, check the Release tag's commit, not
+just the version string.
+
+### Upstream-only workflows to disable in the fork
+
+The fork inherits upstream workflows through those merges. They guard
+themselves with `github.repository == 'liguobao/ds-harness-remote'`, and
+`.github/scripts/check_upstream_guards.py` fails the follow-up run if any of
+those guards disappears (checked after checkout and after every merge, before
+pushing). Disable the upstream-only workflows in fork settings so they are not
+even scheduled to skip:
+
+```sh
+gh workflow disable release.yml              -R justin0406/ds-harness-remote
+gh workflow disable publish-p2p.yml          -R justin0406/ds-harness-remote
+gh workflow disable harmony-hap.yml          -R justin0406/ds-harness-remote
+gh workflow disable comment-watch.yml        -R justin0406/ds-harness-remote
+gh workflow disable haru-e2e.yml             -R justin0406/ds-harness-remote
+gh workflow disable repository-contracts.yml -R justin0406/ds-harness-remote
+```
+
+| Workflow | Why disable |
+| --- | --- |
+| `release.yml` | Upstream npm/GHCR/Release publishing with `contents`, `id-token` and `packages: write`; the fork publishes only its own unsigned IPA Releases |
+| `publish-p2p.yml` | Upstream npm publish through OIDC; the fork does not publish packages |
+| `harmony-hap.yml` | Upstream HarmonyOS build/publish on self-hosted runners |
+| `comment-watch.yml` | Upstream issue-comment watcher on a 30-minute schedule |
+| `haru-e2e.yml` | Upstream Android E2E on self-hosted runners |
+| `repository-contracts.yml` | Read-only contract checks that only add runner time after every follow merge (optional to keep) |
+
+Keep `ios-unsigned-ipa.yml` and `follow-upstream-release.yml` (fork-owned) and
+`harmony-runner-window.yml` (reusable helper, `permissions: {}`). `ci.yml` is
+read-only and may stay if upstream regression signal is wanted. Disabling is by
+workflow file name; after upstream renames or adds workflows, review
+`gh workflow list -R justin0406/ds-harness-remote` again.

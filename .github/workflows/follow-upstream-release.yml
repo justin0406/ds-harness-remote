@@ -56,90 +56,30 @@ jobs:
           REPO: ${{ github.repository }}
           UPSTREAM: liguobao/ds-harness-remote
           DRY_RUN: ${{ inputs.dry_run || false }}
+          RECENT_K: "2"
         run: |
           set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
 
-          # Stable upstream release tags only (drafts/prereleases are ignored).
-          mapfile -t upstream_tags < <(
-            gh api --paginate "repos/${UPSTREAM}/releases?per_page=100" \
-              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$' \
-              | sort -Vu || true
-          )
+          # Stable releases and issues are requested as one JSON object per
+          # line: `gh api --paginate --jq '.[]'` never concatenates pages into
+          # an invalid JSON array.
+          gh api --paginate "repos/${UPSTREAM}/releases?per_page=100" --jq '.[]' \
+            > "$tmp/upstream.ndjson"
+          gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[]' \
+            > "$tmp/fork.ndjson"
+          gh api --paginate \
+            "repos/${REPO}/issues?state=open&labels=upstream-follow-blocked&per_page=100" \
+            --jq '.[]' > "$tmp/blocked.ndjson"
 
-          if [ "${#upstream_tags[@]}" -eq 0 ]; then
-            echo "No stable upstream releases found."
-            echo "candidates=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Stable upstream releases: ${upstream_tags[*]}"
-
-          # Track fork releases that already carry a non-empty IPA asset.
-          mapfile -t fork_releases < <(
-            gh api --paginate "repos/${REPO}/releases?per_page=100" \
-              --jq '.[] | select(.draft == false) | [.tag_name, ([.assets[] | select(.size > 0) | .name] | join(" "))] | @tsv'
-          )
-
-          baseline=""
-          declare -A has_ipa=()
-          for line in "${fork_releases[@]}"; do
-            [ -n "$line" ] || continue
-            tag="${line%%$'\t'*}"
-            assets="${line#*$'\t'}"
-            if [[ " ${assets} " == *".ipa "* ]]; then
-              has_ipa["${tag}"]=1
-              if [ -z "$baseline" ] || [ "$(printf '%s\n%s\n' "$baseline" "$tag" | sort -V | tail -n1)" = "$tag" ]; then
-                baseline="${tag}"
-              fi
-            fi
-          done
-          echo "Highest fork release with IPA asset: ${baseline:-none}"
-
-          candidates=()
-          for tag in "${upstream_tags[@]}"; do
-            if [ -n "${has_ipa[$tag]:-}" ]; then
-              echo "skip ${tag}: fork already has an IPA asset"
-              continue
-            fi
-            if [ -n "$baseline" ] && [ "$(printf '%s\n%s\n' "$baseline" "$tag" | sort -V | tail -n1)" = "$baseline" ]; then
-              echo "skip ${tag}: not newer than fork baseline ${baseline}"
-              continue
-            fi
-            candidates+=("$tag")
-          done
-
-          # With no published fork baseline yet, only follow the newest upstream
-          # release instead of backfilling the whole release history.
-          if [ -z "$baseline" ] && [ "${#candidates[@]}" -gt 1 ]; then
-            newest="${candidates[${#candidates[@]}-1]}"
-            echo "No fork IPA baseline; limiting candidates to newest ${newest}"
-            candidates=("$newest")
-          fi
-
-          if [ "${#candidates[@]}" -eq 0 ]; then
-            echo "No missing upstream releases."
-            echo "candidates=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Candidate releases: ${candidates[*]}"
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "dry_run=true: skipping merge, tag push, and workflow dispatch"
-          fi
-          {
-            echo '### Follow upstream release'
-            echo
-            echo "- Stable upstream releases: ${upstream_tags[*]}"
-            echo "- Highest fork release with IPA asset: ${baseline:-none}"
-            echo "- Candidates: ${candidates[*]}"
-            if [ "$DRY_RUN" = "true" ]; then
-              echo '- dry_run=true: merge, tag push, and workflow dispatch skipped'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          {
-            echo "candidates<<__CANDIDATES__"
-            printf '%s\n' "${candidates[@]}"
-            echo "__CANDIDATES__"
-          } >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/select_upstream_candidates.py \
+            --upstream-releases "$tmp/upstream.ndjson" \
+            --fork-releases "$tmp/fork.ndjson" \
+            --blocked-issues "$tmp/blocked.ndjson" \
+            --recent "${RECENT_K}" \
+            --dry-run "${DRY_RUN}" \
+            --summary "${GITHUB_STEP_SUMMARY}" >> "$GITHUB_OUTPUT"
 
       - name: Merge upstream tags and dispatch unsigned IPA builds
         if: steps.detect.outputs.candidates != '' && inputs.dry_run != true
@@ -148,52 +88,147 @@ jobs:
           REPO: ${{ github.repository }}
           UPSTREAM: liguobao/ds-harness-remote
           CANDIDATES: ${{ steps.detect.outputs.candidates }}
+          MISSING: ${{ steps.detect.outputs.missing }}
+          MAX_ATTEMPTS: "5"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            echo "::group::Follow upstream release ${tag}"
-
-            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
-              git fetch --force --no-tags origin "refs/tags/${tag}:refs/tags/${tag}"
-              tag_sha="$(git rev-parse "${tag}^{commit}")"
-              if ! git cat-file -e "${tag_sha}:.github/workflows/ios-unsigned-ipa.yml" 2>/dev/null; then
-                echo "::error::Fork tag ${tag} does not contain .github/workflows/ios-unsigned-ipa.yml"
-                exit 1
-              fi
-            else
-              git fetch --no-tags "https://github.com/${UPSTREAM}.git" "refs/tags/${tag}"
-              upstream_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
-              if git merge-base --is-ancestor "${upstream_sha}" HEAD; then
-                echo "main already contains upstream ${tag}; tagging current HEAD"
-              else
-                echo "Merging upstream ${tag} (${upstream_sha}) into fork main"
-                if ! git merge --no-edit --no-ff "${upstream_sha}"; then
-                  echo "::error::Could not merge upstream ${tag}; resolve the conflict manually and re-run"
-                  exit 1
-                fi
-                if ! python3 .github/scripts/check_upstream_guards.py; then
-                  echo "::error::Refusing to push ${tag}: an upstream-only workflow lost its repository guard"
-                  exit 1
-                fi
-              fi
-              git push origin HEAD:refs/heads/main
-              git tag "${tag}" HEAD
-              git push origin "refs/tags/${tag}"
-              tag_sha="$(git rev-parse "${tag}^{commit}")"
-            fi
-
-            active_runs="$(gh api "repos/${REPO}/actions/workflows/ios-unsigned-ipa.yml/runs?per_page=100" \
+          dispatch_ipa() {
+            local tag="$1" tag_sha="$2" active_runs
+            active_runs="$(gh api \
+              "repos/${REPO}/actions/workflows/ios-unsigned-ipa.yml/runs?per_page=100" \
               | jq --arg sha "${tag_sha}" '[.workflow_runs[] | select(.head_sha == $sha and (.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "pending" or .status == "requested"))] | length')"
-
             if [ "${active_runs}" -gt 0 ]; then
               echo "${tag} already has ${active_runs} active ios-unsigned-ipa workflow run(s); skipping dispatch"
             else
               gh workflow run ios-unsigned-ipa.yml --repo "${REPO}" --ref "${tag}"
               echo "Dispatched ios-unsigned-ipa.yml at ${tag} (${tag_sha})"
             fi
-            echo "::endgroup::"
+          }
+
+          follow_tag() {
+            local tag="$1" start_sha upstream_sha tag_sha
+            start_sha="$(git rev-parse HEAD)"
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+              # The fork tag already exists (for example tag push succeeded but
+              # an earlier run failed before dispatch): reuse it as-is.
+              git fetch --force --no-tags origin "refs/tags/${tag}:refs/tags/${tag}"
+              tag_sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
+              if ! git cat-file -e "${tag_sha}:.github/workflows/ios-unsigned-ipa.yml" 2>/dev/null; then
+                echo "::error::Fork tag ${tag} (${tag_sha}) does not contain .github/workflows/ios-unsigned-ipa.yml"
+                return 1
+              fi
+            else
+              # Fetch the upstream tag object into a local-only namespace so
+              # annotated/signed tag objects are preserved without occupying
+              # the fork tag name needed for the merge commit below.
+              if ! git fetch --force --no-tags "https://github.com/${UPSTREAM}.git" \
+                "refs/tags/${tag}:refs/upstream-tags/${tag}"; then
+                echo "::error::Could not fetch upstream tag ${tag}"
+                return 1
+              fi
+              upstream_sha="$(git rev-parse "refs/upstream-tags/${tag}^{commit}")"
+              if git merge-base --is-ancestor "${upstream_sha}" HEAD; then
+                echo "main already contains upstream ${tag}; tagging current HEAD"
+              else
+                if ! git merge-tree --write-tree HEAD "${upstream_sha}" >/dev/null 2>&1; then
+                  echo "::error::Merging upstream ${tag} (${upstream_sha}) conflicts with fork main; resolve the conflict manually and re-run"
+                  return 1
+                fi
+                echo "Merging upstream ${tag} (${upstream_sha}) into fork main"
+                if ! git merge --no-edit --no-ff "${upstream_sha}"; then
+                  git merge --abort || true
+                  echo "::error::Could not merge upstream ${tag}; resolve the conflict manually and re-run"
+                  return 1
+                fi
+                if ! python3 .github/scripts/check_upstream_guards.py; then
+                  git reset --hard "${start_sha}"
+                  echo "::error::Refusing to push ${tag}: an upstream-only workflow lost its repository guard"
+                  return 1
+                fi
+              fi
+
+              # No force push: if main moved while this job ran, sync with
+              # origin/main once and retry.
+              if ! git push origin HEAD:refs/heads/main; then
+                echo "Push to fork main was rejected; syncing with origin/main and retrying once"
+                if ! git fetch origin main; then
+                  git reset --hard "${start_sha}"
+                  echo "::error::Could not fetch origin/main while retrying the push for ${tag}"
+                  return 1
+                fi
+                if ! git merge-base --is-ancestor origin/main HEAD; then
+                  if ! git merge --no-edit origin/main; then
+                    git merge --abort || true
+                    git reset --hard "${start_sha}"
+                    echo "::error::origin/main moved and conflicts with upstream ${tag}; resolve the conflict manually"
+                    return 1
+                  fi
+                  if ! python3 .github/scripts/check_upstream_guards.py; then
+                    git reset --hard "${start_sha}"
+                    echo "::error::Refusing to push ${tag}: an upstream-only workflow lost its repository guard"
+                    return 1
+                  fi
+                fi
+                if ! git push origin HEAD:refs/heads/main; then
+                  git reset --hard "${start_sha}"
+                  echo "::error::Could not push fork main for ${tag}"
+                  return 1
+                fi
+              fi
+
+              git tag "${tag}" HEAD
+              if ! git push origin "refs/tags/${tag}"; then
+                echo "::error::Pushed fork main for ${tag} but could not push tag ${tag}; a re-run will tag current main"
+                return 1
+              fi
+              tag_sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
+            fi
+
+            dispatch_ipa "${tag}" "${tag_sha}"
+            python3 .github/scripts/record_follow_failure.py \
+              --repo "${REPO}" --tag "${tag}" --resolve --run-url "${RUN_URL}" || true
+          }
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # Each tag runs in a subshell: one failure never stops the remaining
+          # candidates. Failures are collected and reported together below.
+          failed_tags=()
+          failed_reasons=""
+          while IFS= read -r tag; do
+            [ -n "${tag}" ] || continue
+            log="$(mktemp)"
+            echo "::group::Follow upstream release ${tag}"
+            if ( follow_tag "${tag}" ) 2>&1 | tee "${log}"; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              failed_tags+=("${tag}")
+              reason="$(grep -E '^::error::' "${log}" | tail -n 3 | sed 's/^::error:://' | tr '\n' ';' | cut -c1-500 || true)"
+              if [ -z "${reason}" ]; then
+                reason="$(tail -n 5 "${log}" | tr '\n' ';' | cut -c1-500 || true)"
+              fi
+              failed_reasons+="${tag}|${reason}"$'\n'
+            fi
+            rm -f "${log}"
           done <<< "${CANDIDATES}"
+
+          if [ "${#failed_tags[@]}" -gt 0 ]; then
+            echo "Failed upstream releases: ${failed_tags[*]}"
+            while IFS='|' read -r tag reason; do
+              [ -n "${tag}" ] || continue
+              python3 .github/scripts/record_follow_failure.py \
+                --repo "${REPO}" \
+                --tag "${tag}" \
+                --max-attempts "${MAX_ATTEMPTS}" \
+                --reason "${reason:-workflow failed; see run log}" \
+                --run-url "${RUN_URL}" \
+                || echo "::warning::Could not record a failure issue for ${tag}"
+            done <<< "${failed_reasons}"
+            echo "::error::Some upstream releases failed: ${failed_tags[*]}; see issues labeled upstream-follow-failed"
+            exit 1
+          fi
+          echo "All candidate releases were processed. Still missing an IPA asset: ${MISSING:-none}"

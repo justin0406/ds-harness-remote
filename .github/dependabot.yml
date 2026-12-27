@@ -1,0 +1,17 @@
+# Keep every pinned action up to date. The fork's workflows reference actions by
+# full commit SHA with a trailing `# vX` comment; Dependabot rewrites the SHA and
+# keeps the comment in sync, one grouped PR per day at most.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "daily"
+      timezone: "Asia/Shanghai"
+      time: "08:00"
+    groups:
+      actions:
+        patterns:
+          - "*"
+    pull-request-branch-name:
+      separator: "-"
