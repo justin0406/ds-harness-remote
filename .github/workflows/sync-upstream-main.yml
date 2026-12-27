@@ -1,0 +1,200 @@
+name: Sync upstream main
+
+# Weekly read-only preflight: can upstream main merge cleanly into fork main,
+# and do the upstream-only workflows still carry their repository guard?
+# Scheduled runs only report to the step summary and never push. A conflict or
+# a missing guard fails the run so the outcome is visible. Dispatching with
+# open_pr=true merges locally, re-checks the guards on the merge result, pushes
+# the sync/upstream-main branch and opens (or refreshes) a pull request for
+# human review. Nothing here pushes to main directly.
+on:
+  schedule:
+    # Monday 00:00 UTC (08:00 Asia/Shanghai).
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+    inputs:
+      open_pr:
+        description: "Push sync/upstream-main and open/update a pull request when the merge is clean"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight upstream main merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out fork main with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify fork main still carries upstream workflow guards
+        run: python3 .github/scripts/check_upstream_guards.py
+
+      - name: Preflight upstream main merge
+        run: |
+          set -euo pipefail
+          UPSTREAM_URL="https://github.com/liguobao/ds-harness-remote.git"
+          git fetch --force --no-tags "${UPSTREAM_URL}" refs/heads/main:refs/remotes/upstream/main
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+
+          # Check the tree that would be merged in, not only fork main: a weekly
+          # sync must not import an upstream workflow that lost its guard.
+          git archive refs/remotes/upstream/main .github/workflows | tar -x -C "${tmp}"
+          guard_status="ok"
+          if guard_output="$(python3 .github/scripts/check_upstream_guards.py "${tmp}/.github/workflows" 2>&1)"; then
+            printf '%s\n' "${guard_output}"
+          else
+            guard_status="broken"
+            printf '%s\n' "${guard_output}"
+          fi
+
+          ahead="$(git rev-list --count refs/remotes/upstream/main..HEAD)"
+          behind="$(git rev-list --count HEAD..refs/remotes/upstream/main)"
+          workflow_changes="$(git diff --name-status HEAD...refs/remotes/upstream/main -- .github/workflows || true)"
+
+          set +e
+          merge_output="$(git merge-tree --write-tree HEAD refs/remotes/upstream/main 2>&1)"
+          merge_rc=$?
+          set -e
+          if [ "${merge_rc}" -eq 0 ]; then
+            merge_status="clean"
+          else
+            merge_status="conflict"
+          fi
+
+          {
+            echo "### Weekly upstream main sync preflight"
+            echo
+            echo "- Upstream main: \`$(git rev-parse --short refs/remotes/upstream/main)\`"
+            echo "- Fork main ahead: ${ahead} commit(s); behind: ${behind} commit(s)"
+            echo "- Merge-tree preflight: **${merge_status}**"
+            echo "- Upstream workflow guards: **${guard_status}**"
+            echo
+            if [ "${behind}" -eq 0 ]; then
+              echo "Fork main already contains upstream main; nothing to sync."
+            elif [ "${merge_status}" = "clean" ]; then
+              echo "The merge is clean. Scheduled runs never push; dispatch this workflow with \`open_pr=true\` to push \`sync/upstream-main\` and open a pull request for review."
+            else
+              echo "Merging upstream main conflicts with fork main; resolve the conflict manually. No changes were pushed."
+              echo
+              echo '```text'
+              printf '%s\n' "${merge_output}" | head -n 60
+              echo '```'
+            fi
+            if [ -n "${workflow_changes}" ]; then
+              echo
+              echo "Upstream workflow files changed since the merge base:"
+              echo
+              echo '```text'
+              printf '%s\n' "${workflow_changes}" | head -n 40
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${guard_status}" != "ok" ]; then
+            echo "::error::Upstream-only workflows on upstream/main lost their repository guard; refusing to propose a sync"
+            exit 1
+          fi
+          if [ "${merge_rc}" -ne 0 ]; then
+            echo "::error::Upstream main conflicts with fork main; resolve the conflict manually (nothing was pushed)"
+            exit 1
+          fi
+
+  propose-pr:
+    name: Propose upstream sync pull request
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.open_pr == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out fork main with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream main into the sync branch
+        id: merge
+        run: |
+          set -euo pipefail
+          UPSTREAM_URL="https://github.com/liguobao/ds-harness-remote.git"
+          git fetch --force --no-tags "${UPSTREAM_URL}" refs/heads/main:refs/remotes/upstream/main
+
+          if git merge-base --is-ancestor refs/remotes/upstream/main HEAD; then
+            echo "Fork main already contains upstream main; nothing to propose"
+            echo "has_changes=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          git checkout -B sync/upstream-main
+          if ! git merge-tree --write-tree HEAD refs/remotes/upstream/main >/dev/null 2>&1; then
+            echo "::error::Upstream main conflicts with fork main; refusing to open a pull request"
+            exit 1
+          fi
+          git merge --no-edit --no-ff refs/remotes/upstream/main
+
+          # Re-check the guards on the actual merge result before anything is
+          # pushed: a merged upstream workflow must still carry the guard.
+          if ! python3 .github/scripts/check_upstream_guards.py; then
+            echo "::error::The merged tree lost an upstream workflow guard; refusing to push sync/upstream-main"
+            exit 1
+          fi
+          echo "has_changes=true" >> "${GITHUB_OUTPUT}"
+          echo "upstream_sha=$(git rev-parse --short refs/remotes/upstream/main)" >> "${GITHUB_OUTPUT}"
+
+      - name: Push sync/upstream-main
+        if: steps.merge.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin sync/upstream-main >/dev/null 2>&1; then
+            git fetch origin refs/heads/sync/upstream-main:refs/remotes/origin/sync/upstream-main
+            git push --force-with-lease origin HEAD:refs/heads/sync/upstream-main
+          else
+            git push origin HEAD:refs/heads/sync/upstream-main
+          fi
+
+      - name: Open or refresh the sync pull request
+        if: steps.merge.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          body="$(cat <<EOF
+          Weekly sync of \`liguobao/ds-harness-remote\` main (\`${UPSTREAM_SHA}\`) into fork main.
+
+          - Preflight passed: \`git merge-tree --write-tree\` reported no conflicts.
+          - \`check_upstream_guards.py\` passed on the merged tree.
+          - Opened by a manual \`sync-upstream-main\` dispatch with \`open_pr=true\`. Review the upstream workflow and dependency changes before merging.
+          EOF
+          )"
+          existing="$(gh pr list --repo "${REPO}" --head sync/upstream-main --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${existing}" ]; then
+            gh pr edit "${existing}" --repo "${REPO}" --body "${body}" >/dev/null
+            echo "Updated existing pull request #${existing}"
+          else
+            gh pr create --repo "${REPO}" --base main --head sync/upstream-main \
+              --title "chore: sync weekly upstream main" --body "${body}"
+          fi

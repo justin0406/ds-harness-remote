@@ -167,9 +167,10 @@ The committed workspace includes the Xcode Cloud bootstrap for signed archives a
 
 ## Fork workflow: unsigned IPA releases (`justin0406/ds-harness-remote`)
 
-The fork adds two workflows on top of the upstream ones above. They only build
-and attach **unsigned** IPAs to the fork's own GitHub Releases; nothing is
-signed, submitted to Apple, or published to npm/upstream.
+The fork adds three workflows on top of the upstream ones above. Two build and
+attach **unsigned** IPAs to the fork's own GitHub Releases; the third keeps
+fork `main` close to upstream. Nothing is signed, submitted to Apple, or
+published to npm/upstream.
 
 - `ios-unsigned-ipa.yml` builds on `macos-26-intel` and uploads the IPA as a
   workflow artifact on manual runs. On `v*` tag pushes the read-only `ipa` job
@@ -192,9 +193,19 @@ signed, submitted to Apple, or published to npm/upstream.
   update an issue labeled `upstream-follow-failed`; after 5 failed attempts
   the issue also gets `upstream-follow-blocked` and the tag is no longer
   retried until a maintainer closes the issue. A later successful run closes
-  the open failure issue. Fork `main` is merged with upstream only when
-  following a release tag; there is no weekly sync workflow yet, so between
-  upstream releases the fork can trail upstream by many commits.
+  the open failure issue.
+- `sync-upstream-main.yml` runs weekly (Monday 00:00 UTC, 08:00 Asia/Shanghai)
+  and accepts `workflow_dispatch` with `open_pr=true` (default `false`). The
+  scheduled run is read-only: it runs `check_upstream_guards.py` on fork `main`
+  and on `upstream/main`, runs `git merge-tree --write-tree` against
+  `upstream/main`, lists upstream workflow changes since the merge base, and
+  writes the result to the step summary. A conflict or a missing upstream guard
+  fails the run so the outcome is visible; nothing is pushed. Only a manual
+  dispatch with `open_pr=true` merges `upstream/main` locally, re-checks the
+  guards on the merge result, pushes the `sync/upstream-main` branch (never
+  `main`) and opens or refreshes a pull request for review. Merging that pull
+  request is a human decision; between syncs the fork can still trail upstream
+  by some commits.
 
 ### Tag drift for `v0.6.12`
 
@@ -235,8 +246,9 @@ gh workflow disable repository-contracts.yml -R justin0406/ds-harness-remote
 | `haru-e2e.yml` | Upstream Android E2E on self-hosted runners |
 | `repository-contracts.yml` | Read-only contract checks that only add runner time after every follow merge (optional to keep) |
 
-Keep `ios-unsigned-ipa.yml` and `follow-upstream-release.yml` (fork-owned) and
-`harmony-runner-window.yml` (reusable helper, `permissions: {}`). `ci.yml` is
+Keep `ios-unsigned-ipa.yml`, `follow-upstream-release.yml` and
+`sync-upstream-main.yml` (fork-owned) and `harmony-runner-window.yml`
+(reusable helper, `permissions: {}`). `ci.yml` is
 read-only and may stay if upstream regression signal is wanted. Disabling is by
 workflow file name; after upstream renames or adds workflows, review
 `gh workflow list -R justin0406/ds-harness-remote` again.
