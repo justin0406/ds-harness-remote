@@ -121,10 +121,22 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.open_pr == true
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # 写操作全部走可选的 SYNC_PAT（细粒度 PAT，需 Contents + Pull requests + Workflows 写权限）：
+    # GITHUB_TOKEN 不允许创建/更新 .github/workflows/ 文件，合并 upstream 后必然被 remote 拒绝
+    # （refusing to allow a GitHub App to create or update workflow ... without workflows permission）。
+    # 因此 GITHUB_TOKEN 只给只读权限，未配置 SYNC_PAT 时明确失败而不是推一半。
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
+      - name: Require SYNC_PAT secret for open_pr=true
+        env:
+          SYNC_PAT: ${{ secrets.SYNC_PAT }}
+        run: |
+          if [[ -z "${SYNC_PAT}" ]]; then
+            echo "::error::open_pr=true requires repository secret SYNC_PAT (fine-grained PAT with Contents, Pull requests and Workflows write): GITHUB_TOKEN cannot push workflow file changes. Rerun with open_pr=false or configure SYNC_PAT."
+            exit 1
+          fi
+
       - name: Check out fork main with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -165,7 +177,7 @@ jobs:
       - name: Push sync/upstream-main
         if: steps.merge.outputs.has_changes == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
         run: |
           set -euo pipefail
           gh auth setup-git
@@ -179,7 +191,7 @@ jobs:
       - name: Open or refresh the sync pull request
         if: steps.merge.outputs.has_changes == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
           REPO: ${{ github.repository }}
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
         run: |
