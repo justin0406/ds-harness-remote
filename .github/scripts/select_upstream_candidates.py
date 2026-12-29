@@ -171,14 +171,16 @@ def main(argv: list[str] | None = None) -> int:
         load_ndjson(args.blocked_issues),
         recent=args.recent,
     )
+    # Human-readable progress goes to stderr: stdout is redirected straight
+    # into $GITHUB_OUTPUT by the workflow and must contain only output lines.
     for tag in result["candidates"]:
-        print(f"Candidate release: {tag}")
+        print(f"Candidate release: {tag}", file=sys.stderr)
     if not result["candidates"]:
-        print("No missing upstream releases.")
+        print("No missing upstream releases.", file=sys.stderr)
     for tag in result["missing"]:
-        print(f"Missing IPA asset: {tag}")
+        print(f"Missing IPA asset: {tag}", file=sys.stderr)
     for tag in result["blocked"]:
-        print(f"Blocked (open upstream-follow-blocked issue): {tag}")
+        print(f"Blocked (open upstream-follow-blocked issue): {tag}", file=sys.stderr)
 
     sys.stdout.write(render_outputs(result))
     if args.summary:
