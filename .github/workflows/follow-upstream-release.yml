@@ -41,6 +41,10 @@ jobs:
       - name: Check out fork main with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # Pushing a merge that updates .github/workflows/ requires a token
+          # with the Workflows permission; GITHUB_TOKEN is rejected by GitHub.
+          # Dry runs and detection can still fall back to the default token.
+          token: ${{ secrets.SYNC_PAT || github.token }}
           fetch-depth: 0
 
       # Upstream-only workflows arrive through the merges below and rely on the
@@ -85,6 +89,7 @@ jobs:
         if: steps.detect.outputs.candidates != '' && inputs.dry_run != true
         env:
           GH_TOKEN: ${{ github.token }}
+          SYNC_PAT: ${{ secrets.SYNC_PAT }}
           REPO: ${{ github.repository }}
           UPSTREAM: liguobao/ds-harness-remote
           CANDIDATES: ${{ steps.detect.outputs.candidates }}
@@ -93,6 +98,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+
+          if [ -z "${SYNC_PAT:-}" ]; then
+            echo "::error::SYNC_PAT secret is missing: GITHUB_TOKEN cannot push merges that update workflow files. Add a fine-grained PAT with Contents and Workflows write access as repository secret SYNC_PAT."
+            exit 1
+          fi
 
           dispatch_ipa() {
             local tag="$1" tag_sha="$2" active_runs
