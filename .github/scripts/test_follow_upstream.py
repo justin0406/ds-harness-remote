@@ -1,7 +1,7 @@
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -155,7 +155,8 @@ class SelectUpstreamCandidatesTest(unittest.TestCase):
                 encoding="utf-8",
             )
             buffer = io.StringIO()
-            with redirect_stdout(buffer):
+            stderr = io.StringIO()
+            with redirect_stdout(buffer), redirect_stderr(stderr):
                 rc = select.main(
                     [
                         "--upstream-releases",
@@ -174,6 +175,13 @@ class SelectUpstreamCandidatesTest(unittest.TestCase):
             output = buffer.getvalue()
             self.assertIn("candidates<<__CANDIDATES__\nv0.6.13\n__CANDIDATES__\n", output)
             self.assertIn("blocked<<__BLOCKED__\nv0.6.15\n__BLOCKED__\n", output)
+            # stdout is redirected to $GITHUB_OUTPUT, so human log lines must
+            # not leak into it (GitHub rejects lines without key=value format).
+            self.assertTrue(output.startswith("candidates<<__CANDIDATES__"))
+            self.assertNotIn("Candidate release:", output)
+            self.assertNotIn("Missing IPA asset:", output)
+            self.assertIn("Candidate release: v0.6.13", stderr.getvalue())
+            self.assertIn("Missing IPA asset: v0.6.15", stderr.getvalue())
             text = summary.read_text(encoding="utf-8")
             self.assertIn("Missing `.ipa` asset: `v0.6.13`, `v0.6.15`", text)
             self.assertIn("Blocked after repeated failures: `v0.6.15`", text)
